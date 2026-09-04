@@ -103,26 +103,15 @@ namespace UnityModManagerNet
 
             initialized = true;
 
-            // MonoMod's default DynamicMethod backend emits invalid IL for Harmony
-            // reverse patches on the Unity 6 "BleedingEdge" Mono runtime (macOS /
-            // Apple Silicon), throwing "InvalidProgramException: Invalid IL code" and
-            // killing any mod that uses a reverse patch (e.g. JALib). Forcing the
-            // Cecil backend avoids the broken dynamic-method path. Set before any mod
-            // (or UMM itself) patches; respect a value the user set explicitly.
-            // Two spellings: legacy MonoMod (Harmony <= 2.2) reads MONOMOD_DMD_TYPE;
-            // reorganized MonoMod (Harmony >= 2.3, incl. bundled 2.4.2) reads
-            // MONOMOD_DMDType (ordinal match on "MONOMOD_" + switch name).
-            if (IsMacPlatform() || IsLinuxPlatform())
-            {
-                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MONOMOD_DMD_TYPE")))
-                {
-                    Environment.SetEnvironmentVariable("MONOMOD_DMD_TYPE", "Cecil");
-                }
-                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MONOMOD_DMDType")))
-                {
-                    Environment.SetEnvironmentVariable("MONOMOD_DMDType", "Cecil");
-                }
-            }
+            // NOTE: do not force MonoMod's Cecil DMD backend here. Cecil emits each
+            // patched method into a freshly generated assembly, which breaks game code
+            // that resolves types by unqualified name: Type.GetType(string) searches
+            // mscorlib plus the *calling* assembly, so a patched Assembly-CSharp method
+            // stops finding its own types and gets null back. ADOFAI's
+            // SettingsMenu.UpdateSetting does exactly that and then calls
+            // Enum.GetValues(null), which kills the settings menu. The JALib
+            // InvalidProgramException that once motivated forcing Cecil is fixed by
+            // shipping a Harmony build JALib can reverse-patch, not by the DMD backend.
 
             Logger.Clear();
 

@@ -52,7 +52,20 @@ internal static class Spec
         "UnityModManager.xml",
         "0Harmony.dll",
         "dnlib.dll",
-        "System.Xml.dll"
+        "System.Xml.dll",
+        // 0Harmony is a thin 2.3.6 build (the internals JALib reverse-patches)
+        // running on MonoMod.Core 1.3.3, the Apple Silicon capable detour engine
+        // from Harmony 2.4.2. These satellites are required for it to load.
+        "MonoMod.Backports.dll",
+        "MonoMod.Core.dll",
+        "MonoMod.ILHelpers.dll",
+        "MonoMod.Iced.dll",
+        "MonoMod.Utils.dll",
+        "Mono.Cecil.dll",
+        "Mono.Cecil.Mdb.dll",
+        "Mono.Cecil.Pdb.dll",
+        "Mono.Cecil.Rocks.dll",
+        "System.ValueTuple.dll"
     ];
 }
 

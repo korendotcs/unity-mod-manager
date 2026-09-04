@@ -24,12 +24,10 @@ echo "==> stage UMM payload as app resources"
 PAYLOAD_SRC="../MacTuiInstaller/payload"
 PAYLOAD_DST="Payload"
 rm -rf "$PAYLOAD_DST"; mkdir -p "$PAYLOAD_DST"
-cp "$PAYLOAD_SRC"/UnityModManager.dll \
-   "$PAYLOAD_SRC"/UnityModManager.xml \
-   "$PAYLOAD_SRC"/0Harmony.dll \
-   "$PAYLOAD_SRC"/dnlib.dll \
-   "$PAYLOAD_SRC"/System.Xml.dll \
-   "$PAYLOAD_DST"/
+# Copy every dll/xml the installer expects. 0Harmony is a thin Harmony 2.3.6
+# backed by MonoMod.Core 1.3.3 satellites (Apple Silicon detours + the internals
+# JALib reverse-patches), so the MonoMod/Cecil set has to travel with it.
+cp "$PAYLOAD_SRC"/*.dll "$PAYLOAD_SRC"/*.xml "$PAYLOAD_DST"/
 echo "    -> $PAYLOAD_DST ($(ls "$PAYLOAD_DST" | wc -l | tr -d ' ') files)"
 
 echo "==> resolve NativeAOT runtime pack"
