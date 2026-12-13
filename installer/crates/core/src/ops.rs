@@ -626,44 +626,51 @@ pub fn apply_pending(g: &GameInstall, boot: &dyn Fn() -> crate::game::BootstrapP
     res
 }
 
-/// Installed mods with an update on their provider, and the version it brings.
-pub fn updates(g: &GameInstall, providers: &[ProviderConfig], game_id: &str) -> Vec<(Installed, String)> {
-    let st = state::load(&g.root).unwrap_or_default();
-    let mut out = Vec::new();
-    for p in providers.iter().filter(|p| p.enabled) {
-        let mine: Vec<&Installed> = st.mods.iter().filter(|m| m.provider == p.id).collect();
-        if mine.is_empty() {
-            continue;
-        }
-        let Ok(remote) = provider::list(p, game_id, "") else { continue };
-        for m in mine {
+#[derive(Default)]
+pub struct ModCheck {
+    pub updates: Vec<(Installed, String)>,
+    pub branches: Vec<(Installed, String, Vec<Branch>)>,
+    pub errors: Vec<String>,
+}
+
+/// Read each provider's list once for both the branch picker and available updates.
+pub fn check_mods(g: &GameInstall, providers: &[ProviderConfig], installed: &[Installed]) -> ModCheck {
+    let mut out = ModCheck::default();
+    let queued = pending::load(&g.root);
+    for p in providers.iter().filter(|p| p.enabled && installed.iter().any(|m| m.provider == p.id)) {
+        let remote = match provider::list(p, &g.module, "") {
+            Ok(list) => list,
+            Err(e) => {
+                out.errors.push(format!("{}: {e:#}", p.name));
+                continue;
+            }
+        };
+        for m in installed.iter().filter(|m| m.provider == p.id) {
             let Some(r) = remote.iter().find(|r| r.slug.eq_ignore_ascii_case(&m.slug)) else { continue };
+            let branch = m.branch_of(&r.branches);
+            if r.branches.len() > 1 {
+                let on = branch.map(|b| b.name.clone()).unwrap_or_default();
+                out.branches.push((m.clone(), on, r.branches.clone()));
+            }
+            if queued.ops.iter().any(|op| matches!(op, Op::Install { record, .. } if record.slug.eq_ignore_ascii_case(&m.slug))) {
+                continue;
+            }
             let to = match m.pick() {
-                Pick::Default => crate::version::is_newer(&r.version, &m.version).then(|| r.version.clone()),
+                Pick::Default => r.has_update(branch, &m.version).then(|| r.version.clone()),
                 // A branch numbers its versions its own way (0.3.4-INDEV beside 0.4.1-BETA), so they can't be ordered
                 // against the default's: an update is whatever the branch gives now that isn't installed.
                 pick => {
                     let want = Want { os: g.platform.provider_os(), game_version: &g.version, branch: &pick };
-                    provider::resolve(p, &m.slug, &want).ok().map(|(_, d)| d.version).filter(|v| !v.eq_ignore_ascii_case(&m.version))
+                    match provider::resolve(p, &m.slug, &want) {
+                        Ok((_, d)) => (!d.version.eq_ignore_ascii_case(&m.version)).then_some(d.version),
+                        Err(e) => {
+                            out.errors.push(format!("{}: {e:#}", m.name));
+                            continue;
+                        }
+                    }
                 }
             };
-            out.extend(to.map(|v| (m.clone(), v)));
-        }
-    }
-    out
-}
-
-/// The installed mods that have branches to choose from: the mod, the branch it is on, and all of them.
-pub fn branches(g: &GameInstall, providers: &[ProviderConfig], game_id: &str) -> Vec<(Installed, String, Vec<Branch>)> {
-    let st = state::load(&g.root).unwrap_or_default();
-    let mut out = Vec::new();
-    for p in providers.iter().filter(|p| p.enabled && st.mods.iter().any(|m| m.provider == p.id)) {
-        let Ok(remote) = provider::list(p, game_id, "") else { continue };
-        for m in st.mods.iter().filter(|m| m.provider == p.id) {
-            if let Some(r) = remote.iter().find(|r| r.slug.eq_ignore_ascii_case(&m.slug) && r.branches.len() > 1) {
-                let on = m.branch_of(&r.branches).map(|b| b.name.clone()).unwrap_or_default();
-                out.push((m.clone(), on, r.branches.clone()));
-            }
+            out.updates.extend(to.map(|v| (m.clone(), v)));
         }
     }
     out

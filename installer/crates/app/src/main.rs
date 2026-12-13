@@ -49,9 +49,7 @@ enum Msg {
     Scanned(u64, Box<Scan>),
     /// A page of mods, errors, whether a next page exists, and how many pages there are (when known).
     Remote(u64, Vec<RemoteMod>, Vec<String>, bool, Option<u64>),
-    Updates(u64, Vec<(String, String, String)>),
-    /// Installed mods with branches: slug, the branch it is on, all of them.
-    Branches(u64, Vec<(String, String, Vec<Branch>)>),
+    Updates(u64, bool, ops::ModCheck),
     Modules(Vec<Module>, Vec<IndexEntry>),
     Running(bool),
     /// The game's queue changed outside the app (the in-game Explore, or the game applying it as it starts).
@@ -471,14 +469,8 @@ fn poll(s: &mut App, _: f64, _: &mut Tx) -> bool {
                     && neoumm_core::game::runtime_outdated(x.runtime.as_deref(), &x.boot, x.setup.neoumm_current)
                     && !s.runtime_tried.contains(&x.game.root))
                     .then(|| (x.runtime.clone().unwrap_or_default(), x.boot.version.clone()));
-                let has_mods = !x.st.mods.is_empty();
-                let game = x.game.clone();
                 s.scan = Some(*x);
-                // Which installed mods have branches to choose from (the providers' lists, cached).
-                if has_mods {
-                    let (ps, gseq) = (s.providers(), s.game_seq);
-                    s.job(t!("job.checking_branches"), move || Msg::Branches(gseq, ops::branches(&game, &ps, &game.module).into_iter().map(|(i, on, b)| (i.slug, on, b)).collect()));
-                }
+                check_updates(s, false);
                 // Changes queued while the game ran, and it isn't running now (it closed while the app was shut).
                 if queued && !s.running && !s.pending_tried {
                     s.pending_tried = true;
@@ -509,19 +501,17 @@ fn poll(s: &mut App, _: f64, _: &mut Tx) -> bool {
                     (s.remote, s.remote_errors, s.remote_more, s.remote_pages) = (v, e, more, pages);
                 }
             }
-            Msg::Updates(seq, v) => {
-                if seq != s.game_seq {
+            Msg::Updates(seq, manual, check) => {
+                if seq != s.scan_seq {
                     continue;
                 }
-                if v.is_empty() {
+                if !check.errors.is_empty() {
+                    s.notice = Some((check.errors.join("\n"), true));
+                } else if manual && check.updates.is_empty() {
                     s.notice = Some((t!("updates.none").into(), false));
                 }
-                s.updates = v;
-            }
-            Msg::Branches(seq, v) => {
-                if seq == s.game_seq {
-                    s.branches = v;
-                }
+                s.updates = check.updates.into_iter().map(|(i, to)| (i.slug, i.version, to)).collect();
+                s.branches = check.branches.into_iter().map(|(i, on, b)| (i.slug, on, b)).collect();
             }
             Msg::Modules(m, a) => {
                 s.installed_modules = m;
@@ -753,17 +743,15 @@ fn copyable(k: &Kit, s: String) -> El {
     row().w_full().gap(6.0).center_y().min_w(0.0).child(text(s).font(k.ty.mono).color(k.c.text_strong).selectable(true).wrap().shrink().min_w(0.0)).child(icon)
 }
 
-fn check_updates(s: &mut App) {
-    let (Some(g), ps, gseq) = (s.game(), s.providers(), s.game_seq) else { return };
-    s.job(t!("job.checking_updates"), move || {
-        Msg::Updates(
-            gseq,
-            ops::updates(&g, &ps, &g.module)
-                .into_iter()
-                .map(|(i, to)| (i.slug, i.version, to))
-                .collect(),
-        )
-    });
+fn check_updates(s: &mut App, manual: bool) {
+    let Some(scan) = &s.scan else { return };
+    if !manual && scan.st.mods.is_empty() {
+        s.updates.clear();
+        s.branches.clear();
+        return;
+    }
+    let (g, mods, ps, seq) = (scan.game.clone(), scan.st.mods.clone(), s.providers(), s.scan_seq);
+    s.job(t!("job.checking_updates"), move || Msg::Updates(seq, manual, ops::check_mods(&g, &ps, &mods)));
 }
 
 /// The branches of a mod that has more than one, `on` picked.
@@ -777,7 +765,7 @@ fn footer(s: &App, k: &Kit) -> El {
     let mut r = row().key("footer").w_full().gap(8.0).center_y().child(status_bar(s, k).grow(1.0).min_w(0.0));
     if s.scan.is_some() {
         r = r
-            .child(Button::new(t!("updates.check")).icon(&icons::UPDATE).on_press(check_updates).build(k))
+            .child(Button::new(t!("updates.check")).icon(&icons::UPDATE).on_press(|s: &mut App| check_updates(s, true)).build(k))
             .child(
                 Button::new(t!("play.vanilla")).icon(&icons::PLAY)
                     .disabled(s.running)
@@ -1177,10 +1165,10 @@ fn explore_screen(s: &App, k: &Kit) -> El {
             None if s.settings.beta => Pick::Beta,
             None => Pick::Default,
         };
+        let version = picked.map_or(&m.version, |b| &b.version);
         let action = match installed {
             Some(_) if picked != theirs => Button::new(t!("branch.switch")).icon(&icons::UPDATE).variant(ButtonVariant::Submit),
-            // Versions of another branch aren't ordered against the default's: its updates come from "Check updates".
-            Some(i) if i.pick() != Pick::Default || !neoumm_core::version::is_newer(&m.version, &i.version) => Button::new(t!("installed")).variant(ButtonVariant::Ghost).disabled(true),
+            Some(i) if !m.has_update(picked, &i.version) => Button::new(t!("installed")).variant(ButtonVariant::Ghost).disabled(true),
             Some(_) => Button::new(t!("update")).icon(&icons::UPDATE).variant(ButtonVariant::Submit),
             None => Button::new(t!("install")).icon(&icons::INSTALL).variant(ButtonVariant::Contrast),
         }
@@ -1194,7 +1182,7 @@ fn explore_screen(s: &App, k: &Kit) -> El {
             .grow(1.0)
             .min_w(0.0)
             .gap(4.0)
-            .child(row().gap(8.0).center_y().child(text(m.name.clone()).font(k.ty.ui_medium).color(theme::text_strong())).child(muted(k, m.version.clone())).child(muted(k, if m.author.is_empty() { String::new() } else { format!("· {}", m.author) })).child(badges))
+            .child(row().gap(8.0).center_y().child(text(m.name.clone()).font(k.ty.ui_medium).color(theme::text_strong())).child(muted(k, version.clone())).child(muted(k, if m.author.is_empty() { String::new() } else { format!("· {}", m.author) })).child(badges))
             .child(text(m.summary.clone()).font(k.ty.small).color(k.c.text_muted).wrap().max_lines(2));
         found.push(row().key(format!("remote-{}-{}", m.provider, m.slug)).w_full().py(9.0).gap(12.0).center_y().child(about).child(action));
     }
@@ -1721,7 +1709,7 @@ fn demo_remote() -> Vec<RemoteMod> {
         loaders: vec![],
         game_versions: gv.iter().map(|s| s.to_string()).collect(),
         page_url: String::new(),
-        branches: if slug == "quartz" { ["main", "alpha"].iter().map(|n| Branch { name: n.to_string(), version: String::new(), default: *n == "main", beta: *n == "alpha" }).collect() } else { Vec::new() },
+        branches: if slug == "quartz" { ["main", "alpha"].iter().map(|n| Branch { name: n.to_string(), version: v.into(), default: *n == "main", synced: *n == "alpha", beta: *n == "alpha" }).collect() } else { Vec::new() },
         deprecated_after: None,
         download_url: String::new(),
         sha256: None,
@@ -1837,6 +1825,27 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_scan_checks_installed_mods_and_reports_provider_failure() {
+        let mut s = init();
+        let mut scan = demo_scan();
+        scan.st.mods.truncate(1);
+        scan.st.mods[0].provider = "offline".into();
+        s.settings.providers = vec![ProviderConfig {
+            id: "offline".into(), name: "Offline".into(), format: provider::MODLIST.into(),
+            url: "http://invalid.test".into(), enabled: true, api: None, module: String::new(),
+        }];
+        s.tx.send(Msg::Scanned(s.scan_seq, Box::new(scan))).unwrap();
+        poll(&mut s, 0.0, &mut Tx::default());
+        // The first poll can also consume the worker's reply.
+        if !s.busy.is_empty() {
+            let reply = s.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            s.tx.send(reply).unwrap();
+            poll(&mut s, 0.0, &mut Tx::default());
+        }
+        assert!(matches!(s.notice, Some((msg, true)) if msg.contains("Offline") && msg.contains("non-HTTPS")));
+    }
 
     /// Every scene builds in both themes and both languages (no GPU needed).
     #[test]

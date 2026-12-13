@@ -152,11 +152,11 @@ namespace UnityModManagerNet
             {
                 CalculateWindowPos();
                 FirstLaunch();
-                if (Params.CheckUpdates == 2 || Params.CheckUpdates == 1 && Params.LastUpdateCheck.Date != DateTime.Today)
-                {
-                    CheckModUpdates();
+                // A successful repository check doesn't mean the installer reached the mod providers.
+                if (Params.CheckUpdates == 2 || Params.CheckUpdates == 1 && Params.LastInstallerUpdateCheck.Date != DateTime.Today)
                     CheckInstallerUpdates(Params.AutoUpdate);
-                }
+                if (Params.CheckUpdates == 2 || Params.CheckUpdates == 1 && Params.LastUpdateCheck.Date != DateTime.Today)
+                    CheckModUpdates();
                 if (Params.CheckUpdates != 0)
                 {
                     CheckRelease();

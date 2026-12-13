@@ -38,6 +38,7 @@ namespace UnityModManagerNet
             /// <summary>The window's language code (en, ko); null follows the system language.</summary>
             public string Language = null;
             public DateTime LastUpdateCheck;
+            public DateTime LastInstallerUpdateCheck;
 
             public List<Mod> ModParams = new List<Mod>();
 

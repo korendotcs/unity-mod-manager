@@ -113,6 +113,14 @@ pub struct RemoteMod {
 }
 
 impl RemoteMod {
+    pub fn has_update(&self, branch: Option<&Branch>, installed: &str) -> bool {
+        // Synced releases can switch numbering schemes even on the default branch.
+        match branch {
+            Some(b) if b.synced || !b.default => !b.version.is_empty() && !b.version.eq_ignore_ascii_case(installed),
+            _ => version::is_newer(&self.version, installed),
+        }
+    }
+
     pub fn compatible(&self, game: &str) -> bool {
         let ranges_ok = self.game_versions.is_empty() || self.game_versions.iter().any(|r| version::in_range(r, game));
         let not_deprecated = self.deprecated_after.as_deref().is_none_or(|d| !version::is_newer(game, d));
@@ -125,9 +133,10 @@ impl RemoteMod {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Branch {
     pub name: String,
-    /// Its newest version. Empty in a list response: modlist.org only gives it with the mod itself.
+    /// Its newest approved version, including releases from synced branches.
     pub version: String,
     pub default: bool,
+    pub synced: bool,
     /// The one the provider marks as its beta.
     pub beta: bool,
 }
@@ -295,6 +304,28 @@ pub fn list(cfg: &ProviderConfig, game: &str, query: &str) -> Result<Vec<RemoteM
     Ok(out)
 }
 
+// Details already resolve syncs. Lists instead give all releases, newest first by publication date.
+fn branch_version<'a>(m: &'a Value, branch: &'a Value) -> &'a Value {
+    let mut ids = Vec::new();
+    let mut b = branch;
+    loop {
+        if b["latestVersion"].is_object() {
+            return &b["latestVersion"];
+        }
+        let Some(id) = b["_id"].as_str() else { break };
+        if ids.contains(&id) {
+            break;
+        }
+        ids.push(id);
+        let Some(next) = b["syncedBranchId"].as_str() else { break };
+        let Some(upstream) = m["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["_id"] == next)) else { break };
+        b = upstream;
+    }
+    m["versions"].as_array().into_iter().flatten()
+        .find(|v| v["isApproved"] == true && v["branchId"].as_str().is_some_and(|id| ids.contains(&id)))
+        .unwrap_or(&Value::Null)
+}
+
 fn modlist_mod(cfg: &ProviderConfig, m: &Value, latest: &Value) -> RemoteMod {
     let mut branches: Vec<&Value> = m["branches"].as_array().into_iter().flatten().collect();
     branches.sort_by_key(|b| b["position"].as_u64().unwrap_or(u64::MAX));
@@ -337,7 +368,13 @@ fn modlist_mod(cfg: &ProviderConfig, m: &Value, latest: &Value) -> RemoteMod {
         page_url: format!("{}/mods/{}", base(cfg), s(m, "slug")),
         branches: branches
             .into_iter()
-            .map(|b| Branch { name: s(b, "name"), version: s(&b["latestVersion"], "version"), default: b["isDefault"] == true, beta: b["isBeta"] == true })
+            .map(|b| Branch {
+                name: s(b, "name"),
+                version: s(branch_version(m, b), "version"),
+                default: b["isDefault"] == true,
+                synced: b["syncedBranchId"].is_string(),
+                beta: b["isBeta"] == true,
+            })
             .filter(|b| !b.name.is_empty())
             .collect(),
         deprecated_after: None,
@@ -435,30 +472,40 @@ pub fn resolve(cfg: &ProviderConfig, slug: &str, want: &Want) -> Result<(RemoteM
 /// [`resolve`] for modlist.org, from the mod's own response (`/api/mods/<slug>`).
 fn modlist_download(cfg: &ProviderConfig, slug: &str, v: &Value, want: &Want) -> Result<(RemoteMod, Download)> {
     let all = v["mod"]["branches"].as_array().map(Vec::as_slice).unwrap_or_default();
-    // The version to install, its branch when it isn't just the default, and whether it is the marked beta.
+    // Keep following the chosen branch even when its latest release came from another branch.
     let (ver, branch, beta) = match want.branch {
         Pick::Named(n) => {
             let b = all.iter().find(|b| b["name"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(n)) || b["_id"].as_str() == Some(n)).ok_or_else(|| {
                 anyhow!("{slug} has no branch {n} on {} (it has: {})", cfg.name, all.iter().filter_map(|b| b["name"].as_str()).collect::<Vec<_>>().join(", "))
             })?;
-            (&b["latestVersion"], Some(b), false)
+            (branch_version(&v["mod"], b), Some(b), false)
         }
-        Pick::Beta if v["latestBetaVersion"].is_object() => {
-            let id = &v["latestBetaVersion"]["branchId"];
-            (&v["latestBetaVersion"], all.iter().find(|b| id.is_string() && b["_id"] == *id), true)
+        // latestBetaVersion is null when the beta and default share a release.
+        Pick::Beta => {
+            let marked = all.iter().find(|b| b["isBeta"] == true);
+            let latest = &v["latestBetaVersion"];
+            if let Some(b) = marked && b["syncedBranchId"].is_string() {
+                (branch_version(&v["mod"], b), Some(b), false)
+            } else if latest.is_object() {
+                let id = &latest["branchId"];
+                let b = marked.or_else(|| all.iter().find(|b| id.is_string() && b["_id"] == *id));
+                (latest, b, b.is_none())
+            } else {
+                (&v["latestVersion"], None, false)
+            }
         }
-        _ => (&v["latestVersion"], None, false),
+        Pick::Default => (&v["latestVersion"], None, false),
     };
     if !ver.is_object() {
         bail!("{slug}: no approved version on {}{}", cfg.name, branch.map(|b| format!(" in branch {}", s(b, "name"))).unwrap_or_default());
     }
     let m = modlist_mod(cfg, &v["mod"], ver);
     let files = ver["files"].as_array().cloned().unwrap_or_default();
-    // `version` alone picks the file; `branch` (name or id) keeps it to that branch, should two share a number.
+    // An exact branch match wins over synced releases with the same number on the download endpoint.
     let mut url = format!("{}/api/mods/{}/download?version={}", base(cfg), urlenc(slug), urlenc(&m.version));
     if beta {
         url.push_str("&beta=true");
-    } else if let Some(id) = branch.and_then(|b| b["_id"].as_str()) {
+    } else if let Some(id) = ver["branchId"].as_str().or_else(|| branch.and_then(|b| b["_id"].as_str())) {
         url.push_str(&format!("&branch={}", urlenc(id)));
     }
     if !files.is_empty() {
@@ -468,7 +515,7 @@ fn modlist_download(cfg: &ProviderConfig, slug: &str, v: &Value, want: &Want) ->
         url.push_str(&format!("&file={i}"));
     }
     let name = branch.filter(|b| b["isDefault"] != true).map(|b| s(b, "name")).unwrap_or_default();
-    let d = Download { url, version: m.version.clone(), sha256: ver["sha256"].as_str().map(str::to_string), deps: m.deps.clone(), beta: beta && name.is_empty(), branch: name };
+    let d = Download { url, version: m.version.clone(), sha256: ver["sha256"].as_str().map(str::to_string), deps: m.deps.clone(), beta, branch: name };
     Ok((m, d))
 }
 
@@ -547,6 +594,48 @@ mod tests {
         }
         assert!(get(Pick::Named("main".into())).unwrap_err().to_string().contains("no approved version"));
         assert!(get(Pick::Named("nope".into())).unwrap_err().to_string().contains("it has: beta, main, alpha"));
+    }
+
+    #[test]
+    fn synced_beta_downloads_the_source_file_but_keeps_following_beta() {
+        let cfg = ProviderConfig { id: "modlist".into(), name: "modlist.org".into(), format: MODLIST.into(), url: "https://x".into(), enabled: true, api: None, module: String::new() };
+        let release = json!({"version": "3.0.2", "branchId": "m", "files": [{"index": 0, "loader": "melonloader"}, {"index": 1, "loader": "umm"}]});
+        let v = json!({
+            "mod": {"slug": "quartz", "branches": [
+                {"_id": "m", "name": "main", "isDefault": true, "latestVersion": release},
+                {"_id": "a", "name": "alpha", "isBeta": true, "syncedBranchId": "m", "latestVersion": release}
+            ]},
+            "latestVersion": release, "latestBetaVersion": null
+        });
+        for pick in [Pick::Beta, Pick::Named("alpha".into()), Pick::Named("a".into())] {
+            let (_, d) = modlist_download(&cfg, "quartz", &v, &Want { os: "linux", game_version: "3.4.0", branch: &pick }).unwrap();
+            assert_eq!(d.url, "https://x/api/mods/quartz/download?version=3.0.2&branch=m&file=1");
+            assert_eq!(d.branch, "alpha");
+        }
+    }
+
+    #[test]
+    fn list_uses_the_newest_approved_release_in_the_sync_chain() {
+        let cfg = ProviderConfig { id: "modlist".into(), name: "modlist.org".into(), format: MODLIST.into(), url: "https://x".into(), enabled: true, api: None, module: String::new() };
+        let m = json!({
+            "branches": [
+                {"_id": "a", "name": "alpha", "isDefault": true, "syncedBranchId": "b"},
+                {"_id": "b", "name": "beta", "syncedBranchId": "m"},
+                {"_id": "m", "name": "main"},
+                {"_id": "i", "name": "indev", "syncedBranchId": "m"}
+            ],
+            "versions": [
+                {"branchId": "a", "version": "4", "isApproved": false},
+                {"branchId": "i", "version": "0.4.0-INDEV", "isApproved": true},
+                {"branchId": "m", "version": "0.4.1-BETA", "isApproved": true},
+                {"branchId": "a", "version": "3", "isApproved": true}
+            ]
+        });
+        let r = modlist_mod(&cfg, &m, &m["versions"][2]);
+        assert_eq!(r.branches[0].version, "0.4.1-BETA");
+        assert!(r.has_update(Some(&r.branches[0]), "3"));
+        assert!(!r.has_update(Some(&r.branches[1]), "0.4.1-BETA"));
+        assert_eq!(r.branches[3].version, "0.4.0-INDEV");
     }
 
     #[test]

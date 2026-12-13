@@ -162,7 +162,7 @@ namespace UnityModManagerNet
 #pragma warning disable 0649
             class FoundBranch
             {
-                public string name;
+                public string name, version;
                 public bool @default;
             }
 
@@ -197,6 +197,7 @@ namespace UnityModManagerNet
             class FoundUpdates
             {
                 public List<FoundUpdate> updates;
+                public List<string> errors;
             }
 
             class FoundRelease
@@ -295,16 +296,16 @@ namespace UnityModManagerNet
                 });
             }
 
-            // From the branch picked for it, which it follows from then on; unpicked, the installer chooses.
+            // An update follows the installed branch even if the user hasn't touched the picker.
 #if IL2CPP
             [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
 #endif
-            void Install(FoundMod mod)
+            void Install(FoundMod mod, string picked)
             {
                 if (mod == null || string.IsNullOrEmpty(mod.slug))
                     return;
                 mInstalls[mod.slug] = null;
-                var branch = mBranches.TryGetValue(mod.slug, out var picked) ? " --branch=" + Installer.Word(picked) : "";
+                var branch = string.IsNullOrEmpty(picked) ? "" : " --branch=" + Installer.Word(picked);
                 Installer.Ask("install --provider=" + Installer.Word(mod.provider) + branch + " -- " + Installer.Word(mod.slug), (ok, text) =>
                 {
                     mInstalls[mod.slug] = ok ? "" : (string.IsNullOrEmpty(text) ? "failed" : text);
@@ -328,7 +329,10 @@ namespace UnityModManagerNet
                         Logger.Log("Could not check mod updates with the installer: " + text);
                         return;
                     }
-                    Params.LastUpdateCheck = DateTime.Now;
+                    if (found.errors != null && found.errors.Count > 0)
+                        Logger.Log("Could not check all mod updates: " + string.Join("\n", found.errors.ToArray()));
+                    else
+                        Params.LastInstallerUpdateCheck = DateTime.Now;
                     mUpdates = found.updates.ToArray();
                     foreach (var u in mUpdates)
                         Logger.Log(!string.IsNullOrEmpty(u.error) ? $"Update of {u.name} failed: {u.error}" : $"Update: {u.name} {u.from} -> {u.to}" + (u.queued ? " (installed at the next start)" : ""));
@@ -573,11 +577,18 @@ namespace UnityModManagerNet
 #endif
             void DrawFound(FoundMod mod)
             {
+                var slug = mod.slug ?? "";
+                if (!mBranches.TryGetValue(slug, out var branch))
+                    branch = mod.branch;
+                var selected = mod.branches?.Find(b => b.name == branch);
+                var version = selected?.version;
+                if (string.IsNullOrEmpty(version) && (selected == null || selected.@default))
+                    version = mod.version;
                 GUILayout.BeginHorizontal(row);
                 GUILayout.BeginVertical(GUILayout.ExpandWidth(true));
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(mod.name, modName, GUILayout.ExpandWidth(false));
-                GUILayout.Label(mod.version, inlineMuted, GUILayout.ExpandWidth(false));
+                GUILayout.Label(version ?? "", inlineMuted, GUILayout.ExpandWidth(false));
                 if (!string.IsNullOrEmpty(mod.author))
                     GUILayout.Label("· " + mod.author, inlineMuted, GUILayout.ExpandWidth(false));
                 var source = Array.Find(mProviders, p => p.id == mod.provider);
@@ -598,14 +609,11 @@ namespace UnityModManagerNet
                 GUILayout.BeginHorizontal(fit);
 
                 // Empty when it isn't installed.
-                var slug = mod.slug ?? "";
                 var installed = string.IsNullOrEmpty(mod.installed) ? null : mod.installed;
                 mInstalls.TryGetValue(slug, out var asked);
                 var working = slug.Length > 0 && mInstalls.ContainsKey(slug) && asked == null;
 
                 // The branches of a mod that has more than one, the picked one lit.
-                if (!mBranches.TryGetValue(slug, out var branch))
-                    branch = mod.branch;
                 var branches = mod.branches != null && mod.branches.Count > 1;
                 if (branches && !working && asked != "" && !mod.queued)
                 {
@@ -615,10 +623,7 @@ namespace UnityModManagerNet
                             mBranches[slug] = branch = b.name;
                     GUILayout.EndHorizontal();
                 }
-                // The version shown is the default branch's, and branches number their own way: on another branch the mod
-                // counts as installed, and its updates come from the update check.
-                var isDefault = !branches || mod.branches.Exists(b => b.name == mod.branch && b.@default);
-                var current = installed != null && branch == mod.branch && (installed == mod.version || !isDefault);
+                var current = installed != null && branch == mod.branch && (string.IsNullOrEmpty(version) || string.Equals(installed, version, StringComparison.OrdinalIgnoreCase));
                 if (working)
                     GUILayout.Label(T("working"), inlineMuted, GUILayout.ExpandWidth(false));
                 else if (asked == "" || mod.queued)
@@ -629,7 +634,7 @@ namespace UnityModManagerNet
                     IconLabel(Icon.Apply, T("installed"), inlineMuted, GUILayout.ExpandWidth(false));
                 if (slug.Length > 0 && !working && asked != "" && !mod.queued && mod.compatible && !current
                     && IconButton(installed == null ? Icon.Install : Icon.Update, T(installed == null ? "install" : branch != mod.branch ? "branch.switch" : "update"), chipPrimary, GUILayout.ExpandWidth(false)))
-                    Install(mod);
+                    Install(mod, branch);
                 GUILayout.EndHorizontal();
                 GUILayout.EndVertical();
                 GUILayout.EndHorizontal();

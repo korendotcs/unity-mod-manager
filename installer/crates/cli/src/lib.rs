@@ -533,7 +533,7 @@ pub fn run() -> Result<()> {
         Cmd::Branch { slug, name } => {
             let g = game(&cli, &s)?;
             let ps = modules::providers(&s, &g.module);
-            let all = ops::branches(&g, &ps, &g.module);
+            let all = ops::check_mods(&g, &ps, &state::load(&g.root)?.mods).branches;
             let Some(slug) = slug else {
                 if cli.json {
                     let mods: Vec<_> = all.iter().map(|(i, on, b)| serde_json::json!({ "slug": i.slug, "name": i.name, "version": i.version, "branch": on, "branches": b })).collect();
@@ -568,7 +568,8 @@ pub fn run() -> Result<()> {
         }
         Cmd::Update { slug, all } => {
             let g = game(&cli, &s)?;
-            let ups = ops::updates(&g, &modules::providers(&s, &g.module), &g.module);
+            let check = ops::check_mods(&g, &modules::providers(&s, &g.module), &state::load(&g.root)?.mods);
+            let ups = check.updates;
             if cli.json {
                 // What is newer, and (with a slug or --all) what came of installing it.
                 let mut out = Vec::new();
@@ -585,9 +586,12 @@ pub fn run() -> Result<()> {
                         "error": result.and_then(|r| r.err()).map(|e| format!("{e:#}")).unwrap_or_default(),
                     }));
                 }
-                return print_json(&serde_json::json!({ "updates": out }));
+                return print_json(&serde_json::json!({ "updates": out, "errors": check.errors }));
             }
-            if ups.is_empty() {
+            for error in &check.errors {
+                eprintln!("{error}");
+            }
+            if ups.is_empty() && check.errors.is_empty() {
                 println!("everything is up to date");
             }
             for (i, to) in &ups {
