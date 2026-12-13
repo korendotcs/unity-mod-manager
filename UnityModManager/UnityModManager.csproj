@@ -13,7 +13,7 @@
     <Copyright>Copyright © 2019-$([System.DateTime]::Now.ToString('yyyy'))</Copyright>
     <!-- Year-based (26.x = 2026): above every UMM 0.x, so mods' ManagerVersion checks pass and UMM's installer never
          offers to "update" a NeoUMM install back to UMM. Mods and UMM's installer read the assembly version. -->
-    <Version>26.1.6</Version>
+    <Version>26.1.7</Version>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(TargetFramework)' == 'net6.0'">
@@ -91,6 +91,9 @@
       <UmmFiles Include="$(TargetDir)UnityModManager.dll;$(TargetDir)UnityModManager.xml;$(TargetDir)0Harmony.dll;$(TargetDir)MelonLoader.dll;$(TargetDir)BepInEx.dll;$(TargetDir)0Harmony.ILManipulators.dll;$(TargetDir)MonoMod.Utils.dll;$(TargetDir)Mono.Cecil.dll;$(TargetDir)dnlib.dll;$(LibDir)Harmony/1.2/*.dll" />
     </ItemGroup>
     <Copy SourceFiles="@(UmmFiles)" DestinationFolder="$(DistDir)UnityModManager" />
+    <!-- Harmony built for .NET 4.8, which Doorstop.Entrypoint loads instead on a runtime whose mscorlib has ValueTuple. -->
+    <MSBuild Projects="..\Harmony\Harmony\Harmony.csproj" Targets="Build" Properties="Configuration=ReleaseFat;TargetFramework=net48" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)/../Harmony/Harmony/bin/ReleaseFat/net48/0Harmony.dll" DestinationFolder="$(DistDir)UnityModManager/net48" />
     <Copy SourceFiles="$(LibDir)Pretendard/Pretendard-Regular.otf;$(LibDir)Pretendard/Pretendard-SemiBold.otf;$(LibDir)Pretendard/Pretendard-OFL.txt;$(LibDir)NotoSansSC/NotoSansSC-Regular.otf;$(LibDir)NotoSansSC/NotoSansSC-Medium.otf;$(LibDir)NotoSansSC/NotoSansSC-OFL.txt;$(LibDir)Lucide/Lucide.ttf;$(LibDir)Lucide/Lucide-LICENSE.txt" DestinationFolder="$(DistDir)UnityModManager" />
     <!-- The window's messages: the game layer of lang/, which the installer builds in. -->
     <Copy SourceFiles="$(MSBuildProjectDirectory)/../lang/locales.json;$(MSBuildProjectDirectory)/../lang/game/en.json;$(MSBuildProjectDirectory)/../lang/game/ko.json;$(MSBuildProjectDirectory)/../lang/game/zh-CN.json" DestinationFolder="$(DistDir)UnityModManager/lang" />

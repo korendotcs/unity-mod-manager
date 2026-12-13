@@ -7,9 +7,38 @@ namespace Doorstop
     {
         public static void Start()
         {
+            LoadNet48Harmony();
+            Run();
+        }
+
+        // Separate so JIT-compiling Start does not load UnityModManager's types (and with them 0Harmony) before LoadNet48Harmony.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static void Run()
+        {
             UnpreloadDoorstop();
             UnityModManagerNet.UnityModManager.Installer.ApplyQueued();
             UnityModManagerNet.UnityModManager.Main();
+        }
+
+        /// <summary>
+        /// The net35 Harmony carries its own ValueTuple, so Harmony internals that a .NET 4.x mod reverse-patches (JALib's
+        /// MethodCreator.CreateReplacement) return a different type than the mod's stub: Mono rejects the IL. On a runtime
+        /// whose mscorlib has ValueTuple, load the net48 build first, as official UMM ships; references bind to it by name.
+        /// </summary>
+        internal static void LoadNet48Harmony()
+        {
+            try
+            {
+                if (typeof(object).Assembly.GetType("System.ValueTuple`2") == null)
+                    return;
+                var path = Path.Combine(Path.Combine(Path.GetDirectoryName(typeof(Entrypoint).Assembly.Location), "net48"), "0Harmony.dll");
+                if (File.Exists(path))
+                    System.Reflection.Assembly.LoadFrom(path);
+            }
+            catch (Exception)
+            {
+                // The net35 build next to UnityModManager.dll still loads.
+            }
         }
 
         /// <summary>
