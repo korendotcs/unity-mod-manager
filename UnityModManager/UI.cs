@@ -191,8 +191,7 @@ namespace UnityModManagerNet
 
                 TickUpdate(Time.deltaTime);
 
-                // A hotkey of the user's replaces Ctrl + F10 rather than adding to it.
-                if ((Params.Hotkey.keyCode == KeyCode.None ? Param.DefaultHotkey : Params.Hotkey).Up())
+                if (Params.WindowHotkeyUp())
                 {
                     ToggleWindow();
                 }
@@ -1175,13 +1174,24 @@ namespace UnityModManagerNet
                 }
                 GUILayout.EndHorizontal();
 
-                Setting(T("settings.hotkey"));
-                DrawKeybindingSmart(Params.Hotkey, T("settings.umm_hotkey"), null, GUILayout.ExpandWidth(false));
-                if (Params.Hotkey.keyCode == KeyCode.None)
-                    GUILayout.Label(T("settings.hotkey_none"), valueLabel);
-                else if (IconButton(Icon.Close, T("clear"), button, GUILayout.ExpandWidth(false)))
-                    Params.Hotkey.Change(KeyCode.None);
-                GUILayout.EndHorizontal();
+                var extras = Params.AdditionalHotkeys;
+                for (int i = 0; i <= extras.Count; i++)
+                {
+                    var key = i == 0 ? Params.Hotkey : extras[i - 1];
+                    Setting(i == 0 ? T("settings.hotkey") : "");
+                    DrawKeybindingSmart(key, T("settings.umm_hotkey"), _ => Params.NormalizeHotkeys(), null, GUILayout.ExpandWidth(false));
+                    if (i == 0 && key.keyCode == KeyCode.None)
+                        GUILayout.Label(T("settings.hotkey_none"), valueLabel);
+                    else if (IconButton(Icon.Close, T("clear"), button, GUILayout.ExpandWidth(false)))
+                    {
+                        key.Change(KeyCode.None);
+                        Params.NormalizeHotkeys();
+                    }
+                    if (i == extras.Count && key.keyCode != KeyCode.None &&
+                        GUILayout.Button(T("settings.hotkey_add"), button, GUILayout.ExpandWidth(false)))
+                        extras.Add(new KeyBinding());
+                    GUILayout.EndHorizontal();
+                }
 
                 Setting(T("settings.check_updates"));
                 ToggleGroup(Params.CheckUpdates, Array.ConvertAll(mCheckUpdateStrings, s => T(s)), i => { Params.CheckUpdates = i; }, GUI.skin.button, GUILayout.ExpandWidth(false));

@@ -69,6 +69,7 @@
   "settings.hotkey": "快捷键",
   "settings.umm_hotkey": "UMM 快捷键",
   "settings.hotkey_none": "未设置时为 Ctrl + F10",
+  "settings.hotkey_add": "+ 添加快捷键",
   "settings.check_updates": "检查模组更新",
   "updates.never": "从不",
   "updates.daily": "每天一次",

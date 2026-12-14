@@ -69,6 +69,7 @@
   "settings.hotkey": "단축키",
   "settings.umm_hotkey": "UMM 단축키",
   "settings.hotkey_none": "없으면 Ctrl + F10이에요",
+  "settings.hotkey_add": "+ 단축키 추가",
   "settings.check_updates": "모드 업데이트 확인",
   "updates.never": "안 함",
   "updates.daily": "하루 한 번",

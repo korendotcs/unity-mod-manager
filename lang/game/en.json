@@ -71,6 +71,7 @@
   "settings.hotkey": "Hotkey",
   "settings.umm_hotkey": "UMM Hotkey",
   "settings.hotkey_none": "None means Ctrl + F10",
+  "settings.hotkey_add": "+ Add hotkey",
   "settings.check_updates": "Check for mod updates",
   "updates.never": "Never",
   "updates.daily": "Once a day",

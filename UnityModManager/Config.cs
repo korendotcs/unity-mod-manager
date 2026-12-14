@@ -25,6 +25,24 @@ namespace UnityModManagerNet
             public static KeyBinding DefaultHotkey = new KeyBinding { keyCode = KeyCode.F10, modifiers = 1 };
             public static KeyBinding EscapeHotkey = new KeyBinding { keyCode = KeyCode.Escape };
             public KeyBinding Hotkey = new KeyBinding();
+            public List<KeyBinding> AdditionalHotkeys = new List<KeyBinding>();
+
+            internal void NormalizeHotkeys()
+            {
+                AdditionalHotkeys.RemoveAll(key => key == null || key.keyCode == KeyCode.None);
+                if (Hotkey.keyCode == KeyCode.None && AdditionalHotkeys.Count > 0)
+                {
+                    Hotkey = AdditionalHotkeys[0];
+                    AdditionalHotkeys.RemoveAt(0);
+                }
+            }
+
+            internal bool WindowHotkeyUp()
+            {
+                if (Hotkey.keyCode == KeyCode.None) return DefaultHotkey.Up();
+                return Hotkey.Up() || AdditionalHotkeys.Exists(key => key.Up());
+            }
+
             public int CheckUpdates = 1;
             /// <summary>Updates the installer finds when checking are queued at once; the next start installs them.</summary>
             public bool AutoUpdate = false;
@@ -87,6 +105,7 @@ namespace UnityModManagerNet
                         {
                             var serializer = new XmlSerializer(typeof(Param));
                             var result = serializer.Deserialize(stream) as Param;
+                            result?.NormalizeHotkeys();
 
                             return result ?? new Param();
                         }
