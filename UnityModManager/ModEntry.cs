@@ -560,8 +560,32 @@ namespace UnityModManagerNet
             }
 
             /// <summary>
+            /// Started mods that require this one, directly or through others, each listed before what it requires.
+            /// Visited entries are tracked across the whole walk, so requirement cycles end.
+            /// </summary>
+            List<ModEntry> StartedDependents()
+            {
+                var order = new List<ModEntry>();
+                var visited = new HashSet<ModEntry> { this };
+                void Visit(ModEntry mod)
+                {
+                    foreach (var dependent in modEntries)
+                    {
+                        if (dependent.mStarted && dependent.Requirements.ContainsKey(mod.Info.Id) && visited.Add(dependent))
+                        {
+                            Visit(dependent);
+                            order.Add(dependent);
+                        }
+                    }
+                }
+                Visit(this);
+                return order;
+            }
+
+            /// <summary>
             /// Turns the mod off and takes back what it put into the game: its Harmony patches and, on Mono, its
-            /// MonoBehaviours. The assembly itself stays in memory (Mono can't unload one); Load() brings in a fresh copy.
+            /// MonoBehaviours. Mods that require it are unloaded first. The assembly itself stays in memory (Mono
+            /// can't unload one); Load() brings in a fresh copy.
             /// </summary>
             /// <param name="save">False when the mod's folder is gone: saving its settings would make the folder again.</param>
             internal bool Unload(bool save = true)
@@ -569,11 +593,21 @@ namespace UnityModManagerNet
                 if (!mStarted)
                     return true;
 
-                foreach (var dependent in modEntries.Where(m => m != this && m.mStarted && m.Requirements.ContainsKey(Info.Id)).Reverse().ToArray())
+                foreach (var dependent in StartedDependents())
                 {
-                    if (!dependent.Unload(save))
+                    if (!dependent.UnloadSelf(save))
+                    {
+                        this.Logger.Log($"Unloading canceled: '{dependent.Info.Id}' requires it and refused to turn off.");
                         return false;
+                    }
                 }
+                return UnloadSelf(save);
+            }
+
+            bool UnloadSelf(bool save)
+            {
+                if (!mStarted)
+                    return true;
 
                 this.Logger.Log("Unloading...");
                 try
@@ -656,6 +690,19 @@ namespace UnityModManagerNet
                 return true;
             }
 
+            /// <summary>
+            /// Every kind of patch Harmony keeps for a method, IL manipulators included: the fork lists them apart
+            /// from transpilers.
+            /// </summary>
+            internal static IEnumerable<HarmonyLib.Patch> AllPatches(HarmonyLib.Patches info)
+            {
+                var patches = info.Prefixes.Concat(info.Postfixes).Concat(info.Transpilers).Concat(info.Finalizers).Concat(info.ILManipulators);
+#if !IL2CPP
+                patches = patches.Concat(info.InnerPrefixes).Concat(info.InnerPostfixes);
+#endif
+                return patches;
+            }
+
             static void UnpatchFrom(Assembly assembly)
             {
                 var harmony = new HarmonyLib.Harmony("neoumm.unload");
@@ -664,7 +711,7 @@ namespace UnityModManagerNet
                     var info = HarmonyLib.Harmony.GetPatchInfo(original);
                     if (info == null)
                         continue;
-                    foreach (var patch in info.Prefixes.Concat(info.Postfixes).Concat(info.Transpilers).Concat(info.Finalizers))
+                    foreach (var patch in AllPatches(info).ToArray())
                     {
                         try
                         {
@@ -692,37 +739,53 @@ namespace UnityModManagerNet
 #endif
 
             /// <summary>
-            /// Hot reload: the dll changed on disk. A loaded mod reloads; one that failed gets another try.
+            /// Hot reload: the dll changed on disk. A loaded mod reloads and one that failed gets another try; a
+            /// mod the user turned off stays off.
             /// </summary>
             internal void ReloadFromDisk()
             {
+                if (!Enabled)
+                    return;
                 if (mAssembly != null)
-                {
                     Reload();
-                }
-                else if (Enabled && mErrorOnLoading)
-                {
-                    mErrorOnLoading = false;
-                    mStarted = false;
-                    Active = true;
-                }
+                else
+                    RetryLoad();
+            }
+
+            /// <summary>
+            /// Loads an enabled mod that is not loaded: one that failed because a mod it requires was missing, or one
+            /// unloaded along with a library that is back now.
+            /// </summary>
+            internal void RetryLoad()
+            {
+                if (!Enabled || Loaded)
+                    return;
+                mErrorOnLoading = false;
+                mStarted = false;
+                Active = true;
             }
 
             /// <summary>
             /// Unloads the mod and loads its dll again from disk. Static fields marked [SaveOnReload] carry over.
+            /// Refused while started mods require it: they would keep running on the old copy.
             /// </summary>
-            internal void Reload()
+            internal bool Reload()
             {
                 if (!mStarted)
-                    return;
+                    return false;
 
-                var dependents = modEntries.Where(m => m != this && m.mStarted && m.Requirements.ContainsKey(Info.Id)).Select(m => m.Info.Id).ToArray();
-                if (dependents.Length > 0)
-                    this.Logger.Log($"Reloading; {string.Join(", ", dependents)} still use the old copy until the game restarts.");
+                var dependents = StartedDependents();
+                if (dependents.Count > 0)
+                {
+                    this.Logger.Log($"Not reloading: {string.Join(", ", dependents.Select(m => m.Info.Id).ToArray())} require it and can't move to a new copy. Restart the game to load the new version.");
+                    return false;
+                }
 
                 var oldAssembly = mAssembly;
-                if (!Unload() || !Load() || oldAssembly == null)
-                    return;
+                if (!Unload() || !Load())
+                    return false;
+                if (oldAssembly == null)
+                    return true;
 
                 foreach (var type in oldAssembly.GetTypes())
                 {
@@ -750,6 +813,7 @@ namespace UnityModManagerNet
                         }
                     }
                 }
+                return true;
             }
 
             public bool Invoke(string namespaceClassnameMethodname, out object result, object[] param = null, Type[] types = null)
