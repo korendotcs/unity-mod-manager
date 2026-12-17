@@ -78,29 +78,10 @@ namespace UnityModManagerNet
             //public ModSettings Settings = null;
 
             /// <summary>
-            /// Show button to reload the mod [0.14.0]
+            /// Show button to reload the mod [0.14.0]. NeoUMM reloads any loaded mod: Unload() takes back its Harmony
+            /// patches, so [EnableReloading] is no longer needed.
             /// </summary>
-            public bool CanReload
-            {
-                get
-                {
-                    // Scanning every type is slow for big mods, so it waits until the UI asks.
-                    if (mCanReload == null)
-                    {
-                        try
-                        {
-                            mCanReload = mAssembly != null && ManagerVersion >= VER_0_13 && mAssembly.GetTypes().Any(t => t.IsDefined(typeof(EnableReloadingAttribute), true));
-                        }
-                        catch (Exception)
-                        {
-                            mCanReload = false;
-                        }
-                    }
-                    return mCanReload.Value;
-                }
-            }
-
-            bool? mCanReload;
+            public bool CanReload => mAssembly != null;
 
             /// <summary>
             /// Called to unload old data for reloading mod [0.14.0]
@@ -197,7 +178,7 @@ namespace UnityModManagerNet
 
             bool mFirstLoading = true;
             bool mLoading = false;
-            int mReloaderCount = 0;
+            static int mReloaderCount = 0; // Shared, so a mod hot added again never repeats an earlier copy's name.
 
             bool mActive = false;
 
@@ -450,6 +431,9 @@ namespace UnityModManagerNet
                     {
                         try
                         {
+                            // A mod hot added again finds its old assembly still loaded; it needs a fresh copy like a reload.
+                            if (mFirstLoading && started && IsLoadedInDomain(assemblyPath))
+                                mFirstLoading = false;
                             if (mFirstLoading)
                             {
                                 // Loaded from an unchanged copy, so the mod's own file can be replaced while the game runs. The copy's
@@ -548,11 +532,26 @@ namespace UnityModManagerNet
                 return false;
             }
 
+            static bool IsLoadedInDomain(string assemblyPath)
+            {
+                try
+                {
+                    var name = AssemblyName.GetAssemblyName(assemblyPath).Name;
+                    return AppDomain.CurrentDomain.GetAssemblies().Any(a => a.GetName().Name == name);
+                }
+                catch (Exception)
+                {
+                    return false;
+                }
+            }
+
             // dnlib lives in its own method so Mono only loads it when a mod is reloaded.
             static byte[] RenameForReload(string assemblyPath, int reloaderCount)
             {
                 var modDef = ModuleDefMD.Load(File.ReadAllBytes(assemblyPath));
                 modDef.Assembly.Name += reloaderCount;
+                // Harmony finds a patch method by module id and token; a shared id would resolve it in the old copy.
+                modDef.Mvid = Guid.NewGuid();
                 using (var buf = new MemoryStream())
                 {
                     modDef.Write(buf);
@@ -560,17 +559,34 @@ namespace UnityModManagerNet
                 }
             }
 
-            internal void Reload()
+            /// <summary>
+            /// Turns the mod off and takes back what it put into the game: its Harmony patches and, on Mono, its
+            /// MonoBehaviours. The assembly itself stays in memory (Mono can't unload one); Load() brings in a fresh copy.
+            /// </summary>
+            /// <param name="save">False when the mod's folder is gone: saving its settings would make the folder again.</param>
+            internal bool Unload(bool save = true)
             {
-                if (!mStarted || !CanReload)
-                    return;
+                if (!mStarted)
+                    return true;
 
-                if (OnSaveGUI != null)
-                    OnSaveGUI.Invoke(this);
+                foreach (var dependent in modEntries.Where(m => m != this && m.mStarted && m.Requirements.ContainsKey(Info.Id)).Reverse().ToArray())
+                {
+                    if (!dependent.Unload(save))
+                        return false;
+                }
 
-                this.Logger.Log("Reloading...");
+                this.Logger.Log("Unloading...");
+                try
+                {
+                    if (save && OnSaveGUI != null)
+                        OnSaveGUI.Invoke(this);
+                }
+                catch (Exception e)
+                {
+                    this.Logger.LogException("OnSaveGUI", e);
+                }
 
-                if (Toggleable)
+                if (OnToggle != null)
                 {
                     var b = forbidDisableMods;
                     forbidDisableMods = false;
@@ -584,102 +600,156 @@ namespace UnityModManagerNet
 
                 try
                 {
-                    if (!Active && (OnUnload == null || OnUnload.Invoke(this)))
+                    if (Active || OnUnload != null && !OnUnload.Invoke(this))
                     {
-                        mCache.Clear();
-                        var AccessCacheType = typeof(HarmonyLib.Traverse).Assembly.GetType("HarmonyLib.AccessCache");
-                        var accessCache = typeof(HarmonyLib.Traverse).GetField("Cache", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null);
-                        if (AccessCacheType != null && accessCache != null)
-                        {
-                            string[] fields = { "declaredFields", "declaredProperties", "declaredMethods", "inheritedFields", "inheritedProperties", "inheritedMethods" };
-                            foreach (var field in fields)
-                            {
-                                var accessCacheDict = AccessCacheType.GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(accessCache) as System.Collections.IDictionary;
-                                accessCacheDict?.Clear();
-                            }
-                        }
-
-                        var oldAssembly = Assembly;
-                        mAssembly = null;
-                        mStarted = false;
-                        mErrorOnLoading = false;
-
-                        OnToggle = null;
-                        OnGUI = null;
-                        OnFixedGUI = null;
-                        OnShowGUI = null;
-                        OnHideGUI = null;
-                        OnSaveGUI = null;
-                        OnUnload = null;
-                        OnUpdate = null;
-                        OnFixedUpdate = null;
-                        OnLateUpdate = null;
-                        OnSessionStart = null;
-                        OnSessionStop = null;
-                        CustomRequirements = null;
-                        mCanReload = null;
-
-                        if (Load())
-                        {
-                            var allTypes = oldAssembly.GetTypes();
-                            foreach (var type in allTypes)
-                            {
-                                var t = Assembly.GetType(type.FullName);
-                                if (t != null)
-                                {
-                                    foreach (var field in type.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
-                                    {
-                                        if (field.GetCustomAttributes(typeof(SaveOnReloadAttribute), true).Any())
-                                        {
-                                            var f = t.GetField(field.Name, BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-                                            if (f != null)
-                                            {
-                                                this.Logger.Log($"Copying field '{field.DeclaringType.Name}.{field.Name}'");
-                                                try
-                                                {
-                                                    if (field.FieldType != f.FieldType)
-                                                    {
-                                                        if (field.FieldType.IsEnum && f.FieldType.IsEnum)
-                                                        {
-                                                            f.SetValue(null, Enum.ToObject(f.FieldType, Convert.ToInt32(field.GetValue(null))));
-                                                        }
-                                                        else if (field.FieldType.IsClass && f.FieldType.IsClass)
-                                                        {
-                                                            //f.SetValue(null, Convert.ChangeType(field.GetValue(null), f.FieldType));
-                                                        }
-                                                        else if (field.FieldType.IsValueType && f.FieldType.IsValueType)
-                                                        {
-                                                            //f.SetValue(null, Convert.ChangeType(field.GetValue(null), f.FieldType));
-                                                        }
-                                                    }
-                                                    else
-                                                    {
-                                                        f.SetValue(null, field.GetValue(null));
-                                                    }
-                                                }
-                                                catch (Exception ex)
-                                                {
-                                                    this.Logger.Error(ex.ToString());
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        return;
-                    }
-                    else if (Active)
-                    {
-                        this.Logger.Log("Must be deactivated.");
+                        this.Logger.Log("Unloading canceled: the mod refused to turn off.");
+                        return false;
                     }
                 }
                 catch (Exception e)
                 {
-                    this.Logger.Error(e.ToString());
+                    this.Logger.LogException("OnUnload", e);
+                    return false;
                 }
 
-                this.Logger.Log("Reloading canceled.");
+                var oldAssembly = mAssembly;
+                if (oldAssembly != null)
+                {
+                    UnpatchFrom(oldAssembly);
+#if !IL2CPP
+                    DestroyBehavioursFrom(oldAssembly);
+#endif
+                }
+
+                mCache.Clear();
+                var AccessCacheType = typeof(HarmonyLib.Traverse).Assembly.GetType("HarmonyLib.AccessCache");
+                var accessCache = typeof(HarmonyLib.Traverse).GetField("Cache", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null);
+                if (AccessCacheType != null && accessCache != null)
+                {
+                    string[] fields = { "declaredFields", "declaredProperties", "declaredMethods", "inheritedFields", "inheritedProperties", "inheritedMethods" };
+                    foreach (var field in fields)
+                    {
+                        var accessCacheDict = AccessCacheType.GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(accessCache) as System.Collections.IDictionary;
+                        accessCacheDict?.Clear();
+                    }
+                }
+
+                mAssembly = null;
+                mStarted = false;
+                mErrorOnLoading = false;
+
+                OnToggle = null;
+                OnGUI = null;
+                OnFixedGUI = null;
+                OnShowGUI = null;
+                OnHideGUI = null;
+                OnSaveGUI = null;
+                OnUnload = null;
+                OnUpdate = null;
+                OnFixedUpdate = null;
+                OnLateUpdate = null;
+                OnSessionStart = null;
+                OnSessionStop = null;
+                CustomRequirements = null;
+
+                this.Logger.Log("Unloaded.");
+                return true;
+            }
+
+            static void UnpatchFrom(Assembly assembly)
+            {
+                var harmony = new HarmonyLib.Harmony("neoumm.unload");
+                foreach (var original in HarmonyLib.Harmony.GetAllPatchedMethods().ToArray())
+                {
+                    var info = HarmonyLib.Harmony.GetPatchInfo(original);
+                    if (info == null)
+                        continue;
+                    foreach (var patch in info.Prefixes.Concat(info.Postfixes).Concat(info.Transpilers).Concat(info.Finalizers))
+                    {
+                        try
+                        {
+                            var method = patch.PatchMethod;
+                            if (method?.DeclaringType?.Assembly == assembly)
+                                harmony.Unpatch(original, method);
+                        }
+                        catch (Exception e)
+                        {
+                            UnityModManager.Logger.Error($"Could not unpatch {original.DeclaringType?.FullName}.{original.Name}: {e.Message}");
+                        }
+                    }
+                }
+            }
+
+#if !IL2CPP
+            static void DestroyBehavioursFrom(Assembly assembly)
+            {
+                foreach (var behaviour in UnityEngine.Object.FindObjectsOfType<UnityEngine.MonoBehaviour>())
+                {
+                    if (behaviour != null && behaviour.GetType().Assembly == assembly)
+                        UnityEngine.Object.Destroy(behaviour);
+                }
+            }
+#endif
+
+            /// <summary>
+            /// Hot reload: the dll changed on disk. A loaded mod reloads; one that failed gets another try.
+            /// </summary>
+            internal void ReloadFromDisk()
+            {
+                if (mAssembly != null)
+                {
+                    Reload();
+                }
+                else if (Enabled && mErrorOnLoading)
+                {
+                    mErrorOnLoading = false;
+                    mStarted = false;
+                    Active = true;
+                }
+            }
+
+            /// <summary>
+            /// Unloads the mod and loads its dll again from disk. Static fields marked [SaveOnReload] carry over.
+            /// </summary>
+            internal void Reload()
+            {
+                if (!mStarted)
+                    return;
+
+                var dependents = modEntries.Where(m => m != this && m.mStarted && m.Requirements.ContainsKey(Info.Id)).Select(m => m.Info.Id).ToArray();
+                if (dependents.Length > 0)
+                    this.Logger.Log($"Reloading; {string.Join(", ", dependents)} still use the old copy until the game restarts.");
+
+                var oldAssembly = mAssembly;
+                if (!Unload() || !Load() || oldAssembly == null)
+                    return;
+
+                foreach (var type in oldAssembly.GetTypes())
+                {
+                    var t = Assembly.GetType(type.FullName);
+                    if (t == null)
+                        continue;
+                    foreach (var field in type.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
+                    {
+                        if (!field.GetCustomAttributes(typeof(SaveOnReloadAttribute), true).Any())
+                            continue;
+                        var f = t.GetField(field.Name, BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                        if (f == null)
+                            continue;
+                        this.Logger.Log($"Copying field '{field.DeclaringType.Name}.{field.Name}'");
+                        try
+                        {
+                            if (field.FieldType == f.FieldType)
+                                f.SetValue(null, field.GetValue(null));
+                            else if (field.FieldType.IsEnum && f.FieldType.IsEnum)
+                                f.SetValue(null, Enum.ToObject(f.FieldType, Convert.ToInt32(field.GetValue(null))));
+                        }
+                        catch (Exception ex)
+                        {
+                            this.Logger.Error(ex.ToString());
+                        }
+                    }
+                }
             }
 
             public bool Invoke(string namespaceClassnameMethodname, out object result, object[] param = null, Type[] types = null)
