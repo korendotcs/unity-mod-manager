@@ -81,7 +81,7 @@ namespace Il2CppRuntime.Tests
             Set(a, "mStarted", true);
             Set(b, "mStarted", true);
 
-            Assert.True((bool)Call(a, "Unload", true));
+            Assert.True((bool)Call(a, "Unload"));
             Assert.False(Started(a));
             Assert.False(Started(b));
         }
@@ -108,7 +108,7 @@ namespace Il2CppRuntime.Tests
             var child = Entry("Child", "Lib");
             Activate(child);
 
-            Assert.True((bool)Call(lib, "Unload", true));
+            Assert.True((bool)Call(lib, "Unload"));
             Assert.False(Active(child));
             Assert.False(Started(lib));
 
@@ -195,6 +195,173 @@ namespace Il2CppRuntime.Tests
             Call(mod, "ReloadFromDisk");
             Assert.False(Active(mod));
             Assert.False(Started(mod));
+        }
+
+        void OnUnload(object entry, Func<object, bool> f)
+        {
+            var field = entryType.GetField("OnUnload");
+            field.SetValue(entry, Delegate.CreateDelegate(field.FieldType, f.Target, f.Method));
+        }
+
+        void OnSaveGUI(object entry, Action<object> f)
+        {
+            var field = entryType.GetField("OnSaveGUI");
+            field.SetValue(entry, Delegate.CreateDelegate(field.FieldType, f.Target, f.Method));
+        }
+
+        [Fact]
+        public void Unload_RefusedByTheLibrary_LeavesItAndItsDependentRunning()
+        {
+            var lib = Entry("Lib");
+            var child = Entry("Child", "Lib");
+            Activate(child);
+            OnUnload(lib, _ => false);
+
+            Assert.False((bool)Call(lib, "Unload"));
+            Assert.True(Active(lib));
+            Assert.True(Started(child));
+            Assert.True(Active(child));
+        }
+
+        [Fact]
+        public void Unload_RefusedWithNoDependents_StaysActive()
+        {
+            var mod = Entry("Solo");
+            Activate(mod);
+            OnUnload(mod, _ => false);
+
+            Assert.False((bool)Call(mod, "Unload"));
+            Assert.True(Started(mod));
+            Assert.True(Active(mod));
+        }
+
+        [Fact]
+        public void Unload_RefusedByALaterDependent_StartsTheEarlierOnesAgain()
+        {
+            var lib = Entry("Lib");
+            var middle = Entry("Middle", "Lib");
+            var app = Entry("App", "Middle");
+            Activate(app);
+            OnUnload(middle, _ => false);
+
+            Assert.False((bool)Call(lib, "Unload"));
+            Assert.True(Active(lib));
+            Assert.True(Active(middle));
+            Assert.True(Active(app));
+        }
+
+        [Fact]
+        public void Scan_RemovedLibrary_SavesTheDependentWhoseFolderStaysButNotTheLibrary()
+        {
+            WriteMod("Lib");
+            WriteMod("Child", "Lib");
+            Scan();
+            Scan();
+            var lib = Find("Lib");
+            var child = Find("Child");
+            Assert.True(Active(child));
+            int libSaves = 0, childSaves = 0;
+            OnSaveGUI(lib, _ => libSaves++);
+            OnSaveGUI(child, _ => childSaves++);
+
+            Directory.Delete(Path.Combine(mods, "Lib"), true);
+            Scan();
+            Scan();
+
+            Assert.Equal(1, childSaves);
+            Assert.Equal(0, libSaves);
+            Assert.False(Directory.Exists(Path.Combine(mods, "Lib")));
+        }
+
+        [Fact]
+        public void Scan_LibraryComingBack_RestartsIndirectDependents()
+        {
+            WriteMod("Lib");
+            WriteMod("Middle", "Lib");
+            WriteMod("App", "Middle");
+            Scan();
+            Scan();
+            var app = Find("App");
+            Assert.True(Active(app));
+
+            Directory.Delete(Path.Combine(mods, "Lib"), true);
+            Scan();
+            Scan();
+            Assert.False(Active(app));
+
+            WriteMod("Lib");
+            Scan();
+            Scan();
+            Assert.True(Active(Find("Lib")));
+            Assert.True(Active(Find("Middle")));
+            Assert.True(Active(app));
+        }
+
+        [Fact]
+        public void Scan_LibraryComingBack_LeavesADisabledDependentOff()
+        {
+            WriteMod("Lib");
+            WriteMod("Child", "Lib");
+            Scan();
+            Scan();
+            var child = Find("Child");
+            Directory.Delete(Path.Combine(mods, "Lib"), true);
+            Scan();
+            Scan();
+            Set(child, "Enabled", false);
+
+            WriteMod("Lib");
+            Scan();
+            Scan();
+            Assert.True(Active(Find("Lib")));
+            Assert.False(Active(child));
+        }
+
+        [Fact]
+        public void Scan_DllCopiedAfterInfoJson_IsFoundAndLoaded()
+        {
+            var dir = Directory.CreateDirectory(Path.Combine(mods, "Late")).FullName;
+            File.WriteAllText(Path.Combine(dir, "Info.json"), "{\"Id\":\"Late\",\"Version\":\"1.0.0\",\"EntryMethod\":\"Late.Load\"}");
+            Scan();
+            Scan();
+            var late = Find("Late");
+            Assert.NotNull(late);
+            Assert.False(Active(late));
+
+            WriteLateDll(Path.Combine(dir, "Late.dll"));
+            Scan();
+            Scan();
+            Assert.Equal("Late.dll", infoType.GetField("AssemblyName").GetValue(Get(late, "Info")));
+            Assert.True(Active(late));
+        }
+
+        [Fact]
+        public void Scan_MetadataOnlyMod_StillLoads()
+        {
+            WriteMod("Meta");
+            Scan();
+            Scan();
+            Assert.True(Active(Find("Meta")));
+        }
+
+        // A dll with one parameterless entry method, `static bool Late.Load() => true`.
+        static void WriteLateDll(string path)
+        {
+            var module = new dnlib.DotNet.ModuleDefUser("Late.dll") { Kind = dnlib.DotNet.ModuleKind.Dll };
+            new dnlib.DotNet.AssemblyDefUser("Late", new Version(1, 0)).Modules.Add(module);
+            var type = new dnlib.DotNet.TypeDefUser("", "Late", module.CorLibTypes.Object.TypeDefOrRef)
+            {
+                Attributes = dnlib.DotNet.TypeAttributes.Public | dnlib.DotNet.TypeAttributes.Abstract | dnlib.DotNet.TypeAttributes.Sealed,
+            };
+            module.Types.Add(type);
+            var load = new dnlib.DotNet.MethodDefUser("Load", dnlib.DotNet.MethodSig.CreateStatic(module.CorLibTypes.Boolean),
+                dnlib.DotNet.MethodImplAttributes.IL | dnlib.DotNet.MethodImplAttributes.Managed,
+                dnlib.DotNet.MethodAttributes.Public | dnlib.DotNet.MethodAttributes.Static | dnlib.DotNet.MethodAttributes.HideBySig);
+            load.Body = new dnlib.DotNet.Emit.CilBody();
+            load.Body.Instructions.Add(dnlib.DotNet.Emit.OpCodes.Ldc_I4_1.ToInstruction());
+            load.Body.Instructions.Add(dnlib.DotNet.Emit.OpCodes.Ret.ToInstruction());
+            type.Methods.Add(load);
+            module.Write(path);
         }
 
         static void Prefix() { }

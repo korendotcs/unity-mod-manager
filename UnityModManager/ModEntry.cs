@@ -585,26 +585,42 @@ namespace UnityModManagerNet
             /// <summary>
             /// Turns the mod off and takes back what it put into the game: its Harmony patches and, on Mono, its
             /// MonoBehaviours. Mods that require it are unloaded first. The assembly itself stays in memory (Mono
-            /// can't unload one); Load() brings in a fresh copy.
+            /// can't unload one); Load() brings in a fresh copy. If any of them refuses, the ones already stopped are
+            /// started again. Each mod saves its settings only if its own folder is still there: saving would make a
+            /// removed folder again.
             /// </summary>
-            /// <param name="save">False when the mod's folder is gone: saving its settings would make the folder again.</param>
-            internal bool Unload(bool save = true)
+            internal bool Unload()
             {
                 if (!mStarted)
                     return true;
 
-                foreach (var dependent in StartedDependents())
+                var order = StartedDependents();
+                order.Add(this);
+                var wasActive = order.Select(m => m.mActive).ToArray();
+                for (var i = 0; i < order.Count; i++)
                 {
-                    if (!dependent.UnloadSelf(save))
+                    if (order[i].UnloadSelf(wasActive[i]))
+                        continue;
+                    if (order[i] != this)
+                        this.Logger.Log($"Unloading canceled: '{order[i].Info.Id}' requires it and refused to turn off.");
+                    // Requirements first: the reverse of the unload order.
+                    var failed = new List<string>();
+                    for (var j = i - 1; j >= 0; j--)
                     {
-                        this.Logger.Log($"Unloading canceled: '{dependent.Info.Id}' requires it and refused to turn off.");
-                        return false;
+                        if (!wasActive[j])
+                            continue;
+                        order[j].RetryLoad();
+                        if (!order[j].Active)
+                            failed.Add(order[j].Info.Id);
                     }
+                    if (failed.Count > 0)
+                        UnityModManager.Logger.Error($"Could not start again after a canceled unload: {string.Join(", ", failed.ToArray())}. Restart the game.");
+                    return false;
                 }
-                return UnloadSelf(save);
+                return true;
             }
 
-            bool UnloadSelf(bool save)
+            bool UnloadSelf(bool wasActive)
             {
                 if (!mStarted)
                     return true;
@@ -612,7 +628,7 @@ namespace UnityModManagerNet
                 this.Logger.Log("Unloading...");
                 try
                 {
-                    if (save && OnSaveGUI != null)
+                    if (OnSaveGUI != null && Directory.Exists(Path))
                         OnSaveGUI.Invoke(this);
                 }
                 catch (Exception e)
@@ -632,17 +648,26 @@ namespace UnityModManagerNet
                     mActive = false;
                 }
 
+                bool refused;
                 try
                 {
-                    if (Active || OnUnload != null && !OnUnload.Invoke(this))
-                    {
-                        this.Logger.Log("Unloading canceled: the mod refused to turn off.");
-                        return false;
-                    }
+                    refused = Active || OnUnload != null && !OnUnload.Invoke(this);
                 }
                 catch (Exception e)
                 {
                     this.Logger.LogException("OnUnload", e);
+                    refused = true;
+                }
+                if (refused)
+                {
+                    this.Logger.Log("Unloading canceled: the mod refused to turn off.");
+                    if (wasActive && !mActive)
+                    {
+                        if (OnToggle != null)
+                            Active = true;
+                        else
+                            mActive = true;
+                    }
                     return false;
                 }
 

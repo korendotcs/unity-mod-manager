@@ -49,8 +49,10 @@ namespace UnityModManagerNet
                 sNext = new Dictionary<string, long>();
                 try
                 {
-                    ScanMods();
-                    AddFolders();
+                    var up = new List<ModEntry>();
+                    ScanMods(up);
+                    AddFolders(up);
+                    RetryDependents(up);
                 }
                 finally
                 {
@@ -58,7 +60,7 @@ namespace UnityModManagerNet
                 }
             }
 
-            static void ScanMods()
+            static void ScanMods(List<ModEntry> up)
             {
                 foreach (var mod in modEntries.ToArray())
                 {
@@ -70,8 +72,23 @@ namespace UnityModManagerNet
                         continue;
                     }
                     sRefused.Remove(mod);
-                    if (!mod.HasAssembly || string.IsNullOrEmpty(mod.Info.AssemblyName))
+                    if (!mod.HasAssembly)
                         continue;
+                    if (string.IsNullOrEmpty(mod.Info.AssemblyName))
+                    {
+                        // Info.json came before its dll: take the name ReadMod would have, once the dll holds still.
+                        var late = Path.Combine(dir, mod.Info.Id + ".dll");
+                        var lateStamp = Stamp(late);
+                        if (lateStamp == 0 || !Settled(late, lateStamp))
+                            continue;
+                        mod.Info.AssemblyName = mod.Info.Id + ".dll";
+                        sLoaded[late] = lateStamp;
+                        mod.Logger.Log("Dll arrived; loading.");
+                        mod.RetryLoad();
+                        if (mod.Active)
+                            up.Add(mod);
+                        continue;
+                    }
                     var dll = Path.Combine(dir, mod.Info.AssemblyName);
                     var stamp = Stamp(dll);
                     if (!sLoaded.TryGetValue(dll, out var loaded))
@@ -84,13 +101,15 @@ namespace UnityModManagerNet
                         sLoaded[dll] = stamp;
                         mod.Logger.Log("Changed on disk; hot reloading.");
                         mod.ReloadFromDisk();
+                        if (mod.Active)
+                            up.Add(mod);
                     }
                 }
             }
 
             // Every new folder is registered before any of them loads, so a mod can find a library that arrived
-            // with it. Mods that were waiting for one of them get another try.
-            static void AddFolders()
+            // with it.
+            static void AddFolders(List<ModEntry> up)
             {
                 var known = new HashSet<string>(modEntries.Select(m => m.Path.TrimEnd(Path.DirectorySeparatorChar)), StringComparer.OrdinalIgnoreCase);
                 var added = new List<ModEntry>();
@@ -118,26 +137,40 @@ namespace UnityModManagerNet
                     mod.Logger.Log("New mod folder; hot adding.");
                     added.Add(mod);
                 }
-                if (added.Count == 0)
-                    return;
-
                 foreach (var mod in added)
                 {
                     if (mod.Enabled)
                         mod.Active = true;
+                    if (mod.Active)
+                        up.Add(mod);
                 }
-                var ids = new HashSet<string>(added.Select(m => m.Info.Id));
-                foreach (var mod in modEntries.ToArray())
+            }
+
+            // Mods waiting for one that came up get another try, and so on down the chain: App waits for Middle,
+            // which waits for Lib. Each mod is tried again once it has a requirement that came up; disabled mods stay
+            // off (RetryLoad skips them), and the seen set ends requirement cycles.
+            static void RetryDependents(List<ModEntry> up)
+            {
+                var queue = new Queue<ModEntry>(up);
+                var seen = new HashSet<ModEntry>(up);
+                while (queue.Count > 0)
                 {
-                    if (!added.Contains(mod) && mod.Requirements.Keys.Any(ids.Contains))
+                    var id = queue.Dequeue().Info.Id;
+                    foreach (var mod in modEntries.ToArray())
+                    {
+                        if (seen.Contains(mod) || !mod.Requirements.ContainsKey(id))
+                            continue;
                         mod.RetryLoad();
+                        if (mod.Active && seen.Add(mod))
+                            queue.Enqueue(mod);
+                    }
                 }
             }
 
             static void Remove(ModEntry mod)
             {
                 mod.Logger.Log("Folder removed; hot unloading.");
-                if (!mod.Unload(false))
+                if (!mod.Unload())
                 {
                     sRefused.Add(mod);
                     return;
